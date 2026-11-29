@@ -1,0 +1,24 @@
+diff --git a/src/game/director.c b/src/game/director.c
+index 168e43f..545afc3 100644
+--- a/src/game/director.c
++++ b/src/game/director.c
+@@ -621,6 +621,19 @@ void Cutscene_CameraKey(u8 *d) {
+         return;
+     }
+     k = (f32 *)(AT(d, 0x20, u8 *) + 0x10 + (KEY_AT(d, FRAME(d)) << 5));
++#ifdef __vita__
++    {   /* (Vita) diagnostico: a camera de cada tomada da cena, quando muda de tomada */
++        extern void hg_vita_log(const char *fmt, ...);
++        static u32 lastRec = 0xFFFFFFFFu;
++        u32 rec = REC_AT(d, FRAME(d));
++
++        if (rec != lastRec) {
++            lastRec = rec;
++            hg_vita_log("[camera] tomada %u quadro %u: olho %.1f %.1f %.1f alvo %.1f %.1f %.1f, k6 %.4f k7 %.4f\n",
++                        rec, (u32)FRAME(d), k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
++        }
++    }
++#endif
+     VCALL(gCamera, 0x1C, void (*)(VObject *, f32, f32, f32))(gCamera, k[0], k[1], k[2]);
+     VCALL(gCamera, 0x28, void (*)(VObject *, f32, f32, f32))(gCamera, k[3], k[4], k[5]);
+     VCALL(gCamera, 0x5C, void (*)(VObject *, f32))(gCamera, k[6]);
