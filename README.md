@@ -19,7 +19,7 @@ Depois instale o `.vpk` no Vita (VitaShell).
 Jogável do início, com problemas conhecidos:
 
 - Algumas salas e efeitos ficam entre 20 e 27 fps.
-- Pequenos defeitos visuais, como os cílios.
+- Pequenos defeitos visuais.
 - O painel FX do lado direito liga e desliga efeitos.
 
 O arquivo `ux0:data/hg/log.txt` ajuda a relatar problemas.
