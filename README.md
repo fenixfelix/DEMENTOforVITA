@@ -8,7 +8,6 @@ você precisa da sua própria cópia do jogo (versão americana, SLUS-21075).
 
 Copie para `ux0:data/hg/`:
 
-- `DATA.CVM`: o arquivo de dados do disco.
 - `SLUS_210.75`: o programa do jogo, da raiz do disco. A build pública não traz os dados do
   executável do PS2; ela os lê desse arquivo ao iniciar.
 
