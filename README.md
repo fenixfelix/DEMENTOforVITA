@@ -46,5 +46,5 @@ relação com a Capcom nem com a Sony.
 ---
 
 **English (short):** unofficial, beta PS Vita port of Haunting Ground built on OpenHuey (GPL-3).
-No game data included. Put your own `DATA.CVM` and `SLUS_210.75` (USA disc) in `ux0:data/hg/`,
+No game data included. Put your own `SLUS_210.75` (USA disc) in `ux0:data/hg/`,
 then install the VPK.
