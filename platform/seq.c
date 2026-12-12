@@ -31,9 +31,10 @@ typedef struct Port {
     int res;                    /* ticks per quarter note */
     unsigned usPerQn;
     int relTempo;               /* 0x100 = as written (commands 0x20 / 0x21) */
-    int vol;                    /* the sequence volume 0..127 (0x1E) */
+    int vol;                    /* the sequence volume 0..255, 128 = as written (0x1E) */
     int synthVol;               /* the synth's 0..255 (0x1B) */
     int nrpn;
+    int repeat;                 /* (Vita, build 90) tocada pela musica da fase (0x19 modo 0): ao acabar, volta ao inicio */
     Chan ch[16];
 } Port;
 
@@ -42,11 +43,17 @@ typedef struct SVoice {
     int vol14, pan;             /* the note's volume and pan (before the channel's) */
     int baseNote, fine, rate, bendLo, bendHi;
     unsigned age;
+    int lvl;                    /* (Vita) o volume que saiu da ultima vez (0: nao se ouve) */
 } SVoice;
 
 static Port sPort[NPORT];
 static SVoice sVoice[NVOICE];
 static unsigned sAge;
+#ifdef __vita__
+extern void hg_vita_log(const char *fmt, ...);
+static unsigned sNotes[NPORT], sStolen[NPORT];   /* (Vita, build 89) diagnostico da musica */
+static double sLogT;
+#endif
 
 static unsigned rd32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
 static unsigned rd16(const unsigned char *p) { return p[0] | p[1] << 8; }
@@ -83,6 +90,11 @@ static int voice_alloc(void) {
             best = v;
         }
     }
+#ifdef __vita__
+    if (sVoice[best].port >= 0 && sVoice[best].port < NPORT) {
+        sStolen[sVoice[best].port]++;   /* (diagnostico) uma nota ainda tocando foi cortada */
+    }
+#endif
     return best;
 }
 
@@ -90,7 +102,7 @@ static void voice_volume(int v) {
     SVoice *sv = &sVoice[v];
     Port *p = &sPort[sv->port];
     Chan *c = &p->ch[sv->ch];
-    int x = sv->vol14 * c->vol / 127 * c->expr / 127 * p->vol / 127 * p->synthVol / 255;
+    int x = sv->vol14 * c->vol / 127 * c->expr / 127 * p->vol / 128 * p->synthVol / 255;
     int pan = sv->pan + (c->pan - 64), l, r;
 
     if (pan < 0) {
@@ -98,6 +110,10 @@ static void voice_volume(int v) {
     } else if (pan > 127) {
         pan = 127;
     }
+    if (x > 0x3FFF) {   /* (Vita) o volume da sequencia vai ate 255 (128 = normal): acima disso satura */
+        x = 0x3FFF;
+    }
+    sv->lvl = x;
     if (pan < 0x40) {
         l = x;
         r = x * pan * 2 >> 7;
@@ -180,6 +196,9 @@ static void note_on(Port *p, int ch, int note, int vel) {
             }
             vg = va + rd16(sm) * 8;
             v = voice_alloc();
+#ifdef __vita__
+            sNotes[p - sPort]++;
+#endif
             sceSdSetSwitch(0x1600, 1u << v);
             sVoice[v].port = (int)(p - sPort);
             sVoice[v].ch = ch;
@@ -362,6 +381,21 @@ static void report(void) {
 void seq_tick(double sec) {
     int k;
 
+#ifdef __vita__
+    sLogT += sec;
+    if (sLogT >= 10.0) {   /* (Vita, build 89) a cada 10 s, se alguma porta tocou: notas, roubos, volumes */
+        sLogT = 0;
+        if (sNotes[0] + sNotes[1] + sNotes[2] + sNotes[3] != 0) {
+            hg_vita_log("[musica] 10s: notas %u %u %u %u | cortadas %u %u %u %u | volume sint %d %d %d %d, seq %d %d %d %d\n",
+                        sNotes[0], sNotes[1], sNotes[2], sNotes[3], sStolen[0], sStolen[1], sStolen[2], sStolen[3],
+                        sPort[0].synthVol, sPort[1].synthVol, sPort[2].synthVol, sPort[3].synthVol,
+                        sPort[0].vol, sPort[1].vol, sPort[2].vol, sPort[3].vol);
+        }
+        memset(sNotes, 0, sizeof(sNotes));
+        memset(sStolen, 0, sizeof(sStolen));
+    }
+#endif
+
     for (k = 0; k < NPORT; k++) {
         Port *p = &sPort[k];
         double ticks;
@@ -373,6 +407,23 @@ void seq_tick(double sec) {
         p->wait -= ticks;
         while (p->wait <= 0 && p->playing) {
             if (!port_event(p)) {
+                if (p->repeat && p->data < p->end) {
+                    /* (Vita, build 90) a musica da fase toca as 4 sequencias o tempo todo (as caladas com
+                     * volume 0) e so troca qual se ouve. No port o panico e a perseguicao acabavam em
+                     * ~15-30 s (o log mostrava 0 notas depois disso) e na perseguicao nao havia mais o que
+                     * tocar. Volta ao inicio sem zerar os canais (os volumes que o jogo pos ficam). */
+#ifdef __vita__
+                    if (p->repeat == 1) {
+                        hg_vita_log("[musica] porta %d chegou ao fim: volta ao inicio\n", k);
+                        p->repeat = 2;
+                    }
+#endif
+                    p->pos = p->data;
+                    p->status = 0;
+                    p->loopPos = NULL;
+                    p->wait += vlq(&p->pos, p->end);
+                    continue;
+                }
                 p->playing = 0;
                 all_off(p);
                 report();
@@ -421,6 +472,7 @@ int seq_load(int k, unsigned addr) {
         return -1;
     }
     p = &sPort[k];
+    p->repeat = 0;
     mid = q + 0x30;
     if (memcmp(mid, "IECSidiM", 8) != 0) {
         return -1;
@@ -454,9 +506,17 @@ void seq_play(int k, int on) {
         p->playing = p->data != NULL;
     } else {
         p->playing = 0;
+        p->repeat = 0;
         all_off(p);
     }
     report();
+}
+
+/* (Vita, build 90) a sequencia volta ao inicio quando acaba (a da musica da fase) */
+void seq_set_repeat(int k, int on) {
+    if (k >= 0 && k < NPORT) {
+        sPort[k].repeat = on ? 1 : 0;
+    }
 }
 
 /* back to the start (0x18 with 0) */
@@ -482,7 +542,8 @@ int seq_playing(int k) { return k >= 0 && k < NPORT && sPort[k].playing; }
 
 void seq_set_volume(int k, int v) {
     if (k >= 0 && k < NPORT) {
-        sPort[k].vol = v & 0x7F;
+        sPort[k].vol = v & 0xFF;   /* (Vita) antes & 0x7F: o jogo manda 140 (Capcom: 20..255), que virava 12 - a musica
+                                    * dessa porta quase muda (a das perseguicoes) */
         port_voices(&sPort[k], -1, voice_volume);
     }
 }

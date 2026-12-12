@@ -2,6 +2,12 @@
  * 0x77777777 (commands, 0x20-byte argument blocks) and 0x77777778 (transfers into sound
  * memory), ported from the module (handlers at IRX 0xA7B4 / 0xB018). The sound memory and
  * voices are the SPU2 emulation in spu2.c. */
+#ifdef __vita__
+extern void hg_vita_log(const char *fmt, ...);
+#define SEQLOG(...) hg_vita_log(__VA_ARGS__)   /* (Vita) diagnostico: a musica das perseguicoes */
+#else
+#define SEQLOG(...) ((void)0)
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -340,6 +346,8 @@ static int find_sound(const unsigned char *t, unsigned id, int type2) {
 /* command 0x26: play a sound (IRX 0x7AA0). a[0] bank (| 0x8000: by owner), a[2] flags | id,
    a[3] voice << 24 | pitch << 16 | vol << 8 (offsets / overrides by the flags), a[4] bank of
    the samples (flag 0x04000000), a[5] the 3D left << 16 | right */
+static int sTr;          /* (Vita, build 93) diagnostico [somitem] ligado neste comando */
+int hg_snd_trace;        /* (Vita, build 93) quantos comandos ainda registrar (o jogo liga ao pegar um item) */
 static void play_sound(const unsigned *a) {
     unsigned w = a[2], arg = a[3];
     int type2 = (a[0] & 0x8000) != 0;
@@ -361,6 +369,7 @@ static void play_sound(const unsigned *a) {
                 bank < 0x20 ? sBanks[bank].spu : 0, bank < 0x20 ? sBanks[bank].sdt : 0, id);
     }
     if (bank >= 0x20 || sBanks[bank].sdt == 0) {
+        if (sTr) SEQLOG("[somitem]   som %u: banco %d NAO CARREGADO - pulado\n", id, bank);
         return;
     }
     t = iop_ptr(sBanks[bank].sdt, 0x10);
@@ -369,6 +378,7 @@ static void play_sound(const unsigned *a) {
     }
     first = find_sound(t, id, type2);
     if (first < 0) {
+        if (sTr) SEQLOG("[somitem]   som %u: banco %d nao tem esse som - pulado\n", id, bank);
         return;
     }
     for (nent = 1;; nent++) {
@@ -395,6 +405,7 @@ static void play_sound(const unsigned *a) {
                     e.split, e.voice, e.pri, sVoices[e.voice < NV ? e.voice : 0].pri);
         }
         if ((type2 ? 2 : 1) != t[(first + j) * 16] || (e.flags & 0x20)) {
+            if (sTr) SEQLOG("[somitem]   som %u banco %d parte %d: entrada vazia/de outro tipo - pulada\n", id, bank, j);
             continue;
         }
         if (w & 0x04000000) {
@@ -428,9 +439,14 @@ static void play_sound(const unsigned *a) {
             }
         }
         if (e.pri < sVoices[v0].pri || (e.pri == sVoices[v0].pri && !(e.flags & 1))) {
+            if (sTr) SEQLOG("[somitem]   som %u banco %d parte %d: voz %d ocupada (prioridade %d < %d, tocando=%d) - PULADO\n", id, bank,
+                            j, v0, e.pri, sVoices[v0].pri, sVoices[v0].busy);
             continue;
         }
+        if (sTr) SEQLOG("[somitem]   som %u banco %d parte %d de %d: tocando na voz %d (amostras banco %d prog %d split %d, flags %08X)\n",
+                        id, bank, j, nent, v0, e.bank, e.prog, e.split, w);
         if (!read_tone(sBanks[e.bank].hd, sBanks[e.bank].spu, e.prog, e.split, &tone)) {
+            if (sTr) SEQLOG("[somitem]   ... mas sem o tom (banco %d hd %X) - mudo\n", e.bank, sBanks[e.bank].hd);
             if (sLog) {
                 fprintf(stderr, "snddrv:  no tone (bank %d hd %X)\n", e.bank, sBanks[e.bank].hd);
             }
@@ -617,6 +633,27 @@ static void stop_sound(const unsigned *a) {
     key(0, off0, off1);
 }
 
+/* (Vita, build 115) DIAGNOSTICO [somsala]: um banco de efeitos trocado (troca de sala) - quais vozes
+   ainda tocam sons dele, e os proximos pedidos de som registrados. So registra, nao muda nada. */
+static void snd_bank_diag(const char *what, int k) {
+    int v, n = 0;
+
+    SEQLOG("[somsala] banco %d %s\n", k, what);
+    for (v = 0; v < NV; v++) {
+        if (sVoices[v].busy && sVoices[v].bank == k) {
+            SEQLOG("[somsala]   voz %d ainda tocando som %d desse banco (prioridade %d)\n", v, sVoices[v].entry,
+                   sVoices[v].pri);
+            n++;
+        }
+    }
+    if (n == 0) {
+        SEQLOG("[somsala]   nenhuma voz tocando desse banco\n");
+    }
+    if (hg_snd_trace < 40) {
+        hg_snd_trace = 40;
+    }
+}
+
 /* the command server */
 void *snddrv_rpc(unsigned fno, void *args, int size) {
     unsigned *a = args;
@@ -631,6 +668,13 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
                 a ? a[3] : 0, a ? a[4] : 0);
     }
     memset(sResult, 0, sizeof(sResult));
+    sTr = 0;
+    if (hg_snd_trace > 0) {   /* (Vita, build 93) DIAGNOSTICO: os pedidos de som logo depois de pegar um item */
+        hg_snd_trace--;
+        sTr = 1;
+        SEQLOG("[somitem] comando %02X.%04X | %08X %08X %08X %08X\n", cmd, fno & 0xFFFF, a ? a[0] : 0, a ? a[2] : 0,
+               a ? a[3] : 0, a ? a[4] : 0);
+    }
     switch (cmd) {
     case 0x04:   /* the EE's state block: where the driver's copy is */
         sEeState = a[2];
@@ -640,6 +684,7 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
         unsigned k = fno & 0x7FFF;
 
         if (args != NULL && k < 0x20) {
+            snd_bank_diag("carregado", (int)k);
             memcpy(&sBanks[k], args, 0xB4);
             sBanks[k].owner = (unsigned)-1;
         }
@@ -647,6 +692,7 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
     }
     case 0x0B:
         if ((fno & 0x7FFF) < 0x20) {
+            snd_bank_diag("descarregado", (int)(fno & 0x7FFF));
             memset(&sBanks[fno & 0x7FFF], 0, sizeof(Bank));
         }
         break;
@@ -717,6 +763,8 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
     case 0x0D:
         if (a[0] < 0x20) {
             sResult[0] = (unsigned)seq_load(sBanks[a[0]].mport, sBanks[a[0]].seq);
+            SEQLOG("[musica] carregar sequencia: banco %u porta %d -> %s\n", (unsigned)a[0], sBanks[a[0]].mport,
+                   sResult[0] == 0 ? "ok" : "FALHOU");
         }
         break;
     case 0x18:
@@ -727,11 +775,15 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
     case 0x19:
         if (a[0] < 0x20) {
             seq_play(sBanks[a[0]].mport, 1);
+            seq_set_repeat(sBanks[a[0]].mport, a[2] == 0);   /* (Vita, build 90) modo 0: a musica da fase, que nao para */
+            SEQLOG("[musica] tocar: banco %u porta %d (tocando %d)\n", (unsigned)a[0], sBanks[a[0]].mport,
+                   seq_playing(sBanks[a[0]].mport));
         }
         break;
     case 0x1A:
         if (a[0] < 0x20) {
             seq_play(sBanks[a[0]].mport, 0);
+            SEQLOG("[musica] parar: banco %u porta %d\n", (unsigned)a[0], sBanks[a[0]].mport);
         }
         break;
     case 0x1B:
@@ -742,6 +794,14 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
     case 0x1E:
         if (a[0] < 0x20) {
             seq_set_volume(sBanks[a[0]].mport, (int)a[2]);
+            {   /* (so quando muda, para nao encher o log) */
+                static int last[4] = {-1, -1, -1, -1};
+                int mp = sBanks[a[0]].mport;
+                if (mp >= 0 && mp < 4 && last[mp] != (int)a[2]) {
+                    last[mp] = (int)a[2];
+                    SEQLOG("[musica] volume: porta %d = %d\n", mp, (int)a[2]);
+                }
+            }
         }
         break;
     case 0x1F:
@@ -774,6 +834,7 @@ void *snddrv_rpc(unsigned fno, void *args, int size) {
         break;
     }
     default:
+        if (sTr) SEQLOG("[somitem]   comando %02X NAO TRATADO pelo port\n", cmd);
         break;
     }
     return sResult;

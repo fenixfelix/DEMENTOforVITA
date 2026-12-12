@@ -31,6 +31,7 @@
 #define SAVE_SIZE 0x1900
 #define HEADERS_OFF 0x70  /* 12 save headers, 0x18 each */
 #define SG_PROGRESS 0x40  /* the game scene's Progress (gProgress) */
+#define PROG_KEEP 0xFD0   /* (Vita) o progresso vivo que o save toca (ate +0xFC8, Progress_CopyState) */
 
 extern uint8_t *gGamePtr;
 extern void *gProgress;
@@ -67,8 +68,13 @@ static const char *slot_name(int slot) {
     return name;
 }
 
+/* (Vita) a ultima mensagem, mostrada no menu (L1 + Triangulo) */
+char hg_quick_msg[48];
+extern volatile int hg_cheat_dirty;
 static void toast(const char *msg) {
     snprintf(sToast, sizeof(sToast), "%s", msg);
+    snprintf(hg_quick_msg, sizeof(hg_quick_msg), "%s", msg);
+    hg_cheat_dirty = 1;
     sToastUntil = hg_video_frame + 120;
     fprintf(stderr, "quicksave: %s\n", msg);
 }
@@ -129,6 +135,12 @@ static void quicksave(void *g, int slot) {
     FILE *f;
     int ok = 0;
 
+    /* (Vita) SceneGame_Save nao so copia: ele limpa a flag 0x18 (evento em andamento) e faz a
+     * Daniella / o Hewie / as criaturas / os objetos gravarem seu estado DENTRO do progresso vivo
+     * (gProgress +0x800..+0xFB4). O jogo original so chama isso num espelho, parado; aqui seria no
+     * meio do jogo, entao o progresso vivo e guardado antes e devolvido depois, intacto. */
+    static uint8_t keepProg[PROG_KEEP];
+    memcpy(keepProg, gProgress, PROG_KEEP);
     memcpy(keep, gGamePtr + SAVE_OFF, SAVE_SIZE);
     memcpy(keepHeader, gGamePtr + HEADERS_OFF, 0x18);
     SceneGame_Save(g, 0);
@@ -145,14 +157,11 @@ static void quicksave(void *g, int slot) {
     }
     memcpy(gGamePtr + SAVE_OFF, keep, SAVE_SIZE);
     memcpy(gGamePtr + HEADERS_OFF, keepHeader, 0x18);
+    memcpy(gProgress, keepProg, PROG_KEEP);
     if (ok) {
         char msg[64];
 
-        if (slot == 0) {
-            snprintf(msg, sizeof(msg), "QUICKSAVED (ROOM %02X)", sRoom);
-        } else {
-            snprintf(msg, sizeof(msg), "SAVED TO %s (ROOM %02X)", slot_name(slot), sRoom);
-        }
+        snprintf(msg, sizeof(msg), "SAVED TO SLOT %d - ROOM %02X", slot, sRoom);
         toast(msg);
     } else {
         toast("SAVE FAILED");
@@ -212,7 +221,7 @@ int hg_quick_frame(int32_t mode) {
         if (g != NULL) {
             quicksave(g, slot);
         } else {
-            toast(mode == 3 ? "CAN'T SAVE NOW" : "SAVE: NOT IN PLAY");
+            toast(mode == 3 ? "CANNOT SAVE NOW - TRY AGAIN" : "ONLY IN GAME");
         }
     }
     if (sLoadAsked) {
@@ -223,11 +232,11 @@ int hg_quick_frame(int32_t mode) {
             return 0;
         }
         if (mode != 2 && mode != 3) {
-            toast("LOAD: NOT YET");
+            toast("CANNOT LOAD NOW - TRY AGAIN");
         } else if (!quick_exists(slot)) {
             char msg[64];
 
-            snprintf(msg, sizeof(msg), "%s IS EMPTY", slot_name(slot));
+            snprintf(msg, sizeof(msg), "SLOT %d IS EMPTY", slot);
             toast(msg);
         } else {
             sLoading = slot + 1;
@@ -266,7 +275,7 @@ void hg_quick_next_scene(int32_t *mode, int32_t *param) {
     } else {
         char msg[64];
 
-        snprintf(msg, sizeof(msg), "LOADED %s", slot_name(slot));
+        snprintf(msg, sizeof(msg), "LOADED SLOT %d", slot);
         toast(msg);
     }
 }

@@ -26,8 +26,96 @@
 #define fseek64 fseeko
 #endif
 
+/* (Vita, build 150) the image is 4.5 GB: on the Vita the C library seeks only 32-bit offsets (fseeko
+ * with a 32-bit off_t), so a .iso's DATA.CVM (far into the disc) couldn't be read. The image and the
+ * game's files are read through these: sceIo (64-bit offsets) on the Vita, stdio elsewhere. */
+#ifdef __vita__
+#include <psp2/io/fcntl.h>
+/* (Vita, build 153) each open file keeps a 64 KB read-ahead buffer: the game reads in small pieces, and
+ * without the buffer (build 150-152) every piece was a seek + read on the memory card: stutter */
+enum { DBUF = 64 * 1024 };
+typedef struct DFile {
+    SceUID fd;
+    int64_t bat;   /* where the buffer starts in the file; -1 = empty */
+    size_t bn;     /* bytes in the buffer */
+    uint8_t *b;
+} DFile;
+static DFile *dopen(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    DFile *f;
+
+    if (fd < 0) {
+        return NULL;
+    }
+    f = calloc(1, sizeof(*f));
+    f->fd = fd;
+    f->bat = -1;
+    f->b = malloc(DBUF);
+    return f;
+}
+static void dclose(DFile *f) {
+    if (f != NULL) {
+        sceIoClose(f->fd);
+        free(f->b);
+        free(f);
+    }
+}
+static size_t draw_at(DFile *f, int64_t at, void *buf, size_t n) {   /* straight from the card */
+    size_t got = 0;
+
+    if (sceIoLseek(f->fd, (SceOff)at, SCE_SEEK_SET) < 0) {
+        return 0;
+    }
+    while (got < n) {
+        int r = sceIoRead(f->fd, (char *)buf + got, (SceSize)(n - got));
+
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    return got;
+}
+static size_t dread_at(DFile *f, int64_t at, void *buf, size_t n) {
+    size_t got = 0;
+
+    if (f->b == NULL || n >= DBUF) {   /* big reads go straight (no copy) */
+        return draw_at(f, at, buf, n);
+    }
+    while (got < n) {
+        int64_t p = at + (int64_t)got;
+        size_t k;
+
+        if (f->bat < 0 || p < f->bat || p >= f->bat + (int64_t)f->bn) {
+            f->bat = p;
+            f->bn = draw_at(f, p, f->b, DBUF);
+            if (f->bn == 0) {
+                f->bat = -1;
+                break;
+            }
+        }
+        k = (size_t)(f->bat + (int64_t)f->bn - p);
+        if (k > n - got) {
+            k = n - got;
+        }
+        memcpy((char *)buf + got, f->b + (p - f->bat), k);
+        got += k;
+    }
+    return got;
+}
+static int64_t dsize(DFile *f) { return (int64_t)sceIoLseek(f->fd, 0, SCE_SEEK_END); }
+#else
+typedef FILE DFile;
+static DFile *dopen(const char *path) { return fopen(path, "rb"); }
+static void dclose(DFile *f) { if (f != NULL) fclose(f); }
+static size_t dread_at(DFile *f, int64_t at, void *buf, size_t n) {
+    return fseek64(f, at, SEEK_SET) == 0 ? fread(buf, 1, n, f) : 0;
+}
+static int64_t dsize(DFile *f) { fseek64(f, 0, SEEK_END); return (int64_t)ftell(f); }
+#endif
+
 struct HgFile {
-    FILE *fp;
+    DFile *fp;
     int64_t base;   /* where the file starts in fp */
     long size, pos;
 };
@@ -57,8 +145,8 @@ static void norm(char *s) {
     }
 }
 
-static int read_at(FILE *fp, int64_t at, void *buf, size_t n) {
-    return fseek64(fp, at, SEEK_SET) == 0 && fread(buf, 1, n, fp) == n;
+static int read_at(DFile *fp, int64_t at, void *buf, size_t n) {
+    return dread_at(fp, at, buf, n) == n;
 }
 
 static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -79,7 +167,7 @@ static void add_file(const char *path, int64_t at, long size) {
  * each file. 0 if the directory couldn't be read. */
 typedef void (*FileCb)(const char *path, int64_t at, long size, void *arg);
 
-static int walk(FILE *fp, int64_t base, uint32_t lba, uint32_t size, const char *prefix, int depth, FileCb cb,
+static int walk(DFile *fp, int64_t base, uint32_t lba, uint32_t size, const char *prefix, int depth, FileCb cb,
                 void *arg) {
     uint8_t *d;
     uint32_t i = 0;
@@ -128,7 +216,7 @@ static int walk(FILE *fp, int64_t base, uint32_t lba, uint32_t size, const char 
 }
 
 /* the ISO 9660 image at `base`: its top folder's sector and size; 0 if it isn't one */
-static int iso_root(FILE *fp, int64_t base, uint32_t *lba, uint32_t *size) {
+static int iso_root(DFile *fp, int64_t base, uint32_t *lba, uint32_t *size) {
     uint8_t pvd[SECTOR];
 
     if (!read_at(fp, base + 16 * SECTOR, pvd, SECTOR) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
@@ -148,14 +236,24 @@ typedef struct Find {
     const char *want;
     int64_t at;
     long size;
+    int parts;   /* (build 151) quantos registros com esse nome (arquivo grande em varios pedacos) */
 } Find;
 
 static void find_cb(const char *path, int64_t at, long size, void *arg) {
     Find *f = arg;
 
     if (strcasecmp(path, f->want) == 0) {
-        f->at = at;
-        f->size = size;
+        /* (Vita, build 151) um arquivo grande pode vir em varios registros seguidos ("multi-extent" do
+         * ISO 9660): antes ficava o ULTIMO pedaco, e o DATA.CVM da ISO nao era achado no comeco. Agora fica o
+         * primeiro, e os seguintes que continuam colados nele somam o tamanho */
+        fprintf(stderr, "hg: na imagem: %s em %lld, %ld bytes\n", path, (long long)at, size);
+        if (f->at < 0) {
+            f->at = at;
+            f->size = size;
+        } else if (at == f->at + (int64_t)f->size) {
+            f->size += size;
+        }
+        f->parts++;
     }
 }
 
@@ -178,13 +276,90 @@ static int is_dir(const char *path) {
     return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY;
 }
 
+/* (Vita, build 152) some .iso files point (in the ISO 9660 folder table) to a place where DATA.CVM isn't:
+ * the disc was rebuilt by a tool that kept the table stale (7-Zip reads the other table, UDF, so extracting
+ * worked). Then search the image for the DATA.CVM header ("CVMH" + an ISO 9660 image 0x1800 bytes after
+ * it): first near where the table says, then the whole image. The place found is kept in a file next to
+ * the image, so only the first start searches. */
+static int cvm_ok(DFile *fp, int64_t at) {
+    uint8_t m[4];
+    uint32_t l, z;
+
+    return at >= 0 && read_at(fp, at, m, 4) && memcmp(m, "CVMH", 4) == 0 && iso_root(fp, at + CVM_HEADER, &l, &z);
+}
+
+static int64_t cvm_scan(DFile *fp, int64_t from, int64_t to) {
+    enum { CH = 1 << 20 };
+    uint8_t *b = malloc(CH + 3);
+    int64_t at, r = -1, said = from;
+
+    if (b == NULL) {
+        return -1;
+    }
+    for (at = from < 0 ? 0 : from; at < to && r < 0; at += CH) {
+        size_t n = dread_at(fp, at, b, CH + 3), i;
+
+        if (n < 4) {
+            break;
+        }
+        for (i = 0; i + 4 <= n && r < 0; i++) {
+            if (b[i] == 'C' && b[i + 1] == 'V' && b[i + 2] == 'M' && b[i + 3] == 'H' && cvm_ok(fp, at + (int64_t)i)) {
+                r = at + (int64_t)i;
+            }
+        }
+        if (at - said >= (int64_t)512 << 20) {
+            said = at;
+            fprintf(stderr, "hg: procurando o DATA.CVM na imagem... %lld MB\n", (long long)(at >> 20));
+            fflush(stderr);
+        }
+    }
+    free(b);
+    return r;
+}
+
+static int64_t cvm_find(DFile *fp, const char *path, int64_t guess) {
+    char memo[1100];
+    FILE *m;
+    long long sz = (long long)dsize(fp), msz = -1, mat = -1;
+    int64_t r;
+
+    snprintf(memo, sizeof(memo), "%s.cvm", path);
+    if ((m = fopen(memo, "r")) != NULL) {
+        if (fscanf(m, "%lld %lld", &msz, &mat) != 2) {
+            msz = -1;
+        }
+        fclose(m);
+        if (msz == sz && cvm_ok(fp, (int64_t)mat)) {
+            fprintf(stderr, "hg: DATA.CVM em %lld (guardado em %s)\n", mat, memo);
+            return (int64_t)mat;
+        }
+    }
+    fprintf(stderr, "hg: a tabela da ISO aponta o DATA.CVM para %lld, mas ele nao esta la: procurando (so na primeira vez)\n",
+            (long long)guess);
+    fflush(stderr);
+    r = cvm_scan(fp, guess - ((int64_t)64 << 20), guess + ((int64_t)64 << 20));
+    if (r < 0) {
+        r = cvm_scan(fp, 0, (int64_t)sz);
+    }
+    if (r >= 0) {
+        fprintf(stderr, "hg: DATA.CVM achado em %lld\n", (long long)r);
+        if ((m = fopen(memo, "w")) != NULL) {
+            fprintf(m, "%lld %lld\n", sz, (long long)r);
+            fclose(m);
+        }
+    } else {
+        fprintf(stderr, "hg: DATA.CVM nao achado na imagem\n");
+    }
+    return r;
+}
+
 /* an image file: the disc (DATA.CVM inside it) or DATA.CVM */
 static int open_image(const char *path) {
-    FILE *fp = fopen(path, "rb");
+    DFile *fp = dopen(path);
     uint8_t magic[4];
     uint32_t lba, size;
     int64_t cvm = -1;
-    Find f = {"DATA.CVM", -1, 0};
+    Find f = {"DATA.CVM", -1, 0, 0};
 
     if (fp == NULL) {
         snprintf(sError, sizeof(sError), "can't open \"%s\"", path);
@@ -193,7 +368,7 @@ static int open_image(const char *path) {
     if (read_at(fp, 0, magic, 4) && memcmp(magic, "CVMH", 4) == 0) {
         cvm = 0;
     } else if (iso_root(fp, 0, &lba, &size)) {
-        Find exe = {"SLUS_210.75", -1, 0};
+        Find exe = {"SLUS_210.75", -1, 0, 0};
 
         walk(fp, 0, lba, size, "", 0, find_cb, &f);
         walk(fp, 0, lba, size, "", 0, find_cb, &exe);
@@ -204,22 +379,36 @@ static int open_image(const char *path) {
         }
         if (f.at < 0) {
             snprintf(sError, sizeof(sError), "\"%s\" is a disc image, but not of Haunting Ground (no DATA.CVM)", path);
-            fclose(fp);
+            dclose(fp);
             return 0;
         }
         cvm = f.at;
+        if (!cvm_ok(fp, cvm)) {   /* (build 152) a tabela da ISO nao bate: procura o DATA.CVM */
+            int64_t c = cvm_find(fp, path, cvm);
+
+            if (c >= 0) {
+                cvm = c;
+            }
+        }
     } else {
         snprintf(sError, sizeof(sError), "\"%s\" isn't a disc image (.iso) or a DATA.CVM", path);
-        fclose(fp);
+        dclose(fp);
         return 0;
+    }
+    {   /* (Vita, build 151) diagnostico: o que esta no comeco do DATA.CVM */
+        uint8_t m[4] = {0, 0, 0, 0};
+        int ok = read_at(fp, cvm, m, 4);
+
+        fprintf(stderr, "hg: DATA.CVM em %lld (%d pedaco(s)): leitura %s, comeca com %02X %02X %02X %02X\n", (long long)cvm,
+                f.parts, ok ? "ok" : "FALHOU", m[0], m[1], m[2], m[3]);
     }
     if (!read_at(fp, cvm, magic, 4) || memcmp(magic, "CVMH", 4) != 0 || !iso_root(fp, cvm + CVM_HEADER, &lba, &size)) {
         snprintf(sError, sizeof(sError), "the DATA.CVM in \"%s\" can't be read", path);
-        fclose(fp);
+        dclose(fp);
         return 0;
     }
     walk(fp, cvm + CVM_HEADER, lba, size, "", 0, list_cb, NULL);
-    fclose(fp);
+    dclose(fp);
     snprintf(sImage, sizeof(sImage), "%s", path);
     return 1;
 }
@@ -316,9 +505,9 @@ static void find_exe(const char *path) {
 
 HgFile *hg_disc_exe(void) {
     HgFile *h;
-    FILE *fp;
+    DFile *fp;
 
-    if (sExeAt < 0 || (fp = fopen(sExe, "rb")) == NULL) {
+    if (sExeAt < 0 || (fp = dopen(sExe)) == NULL) {
         return NULL;
     }
     h = calloc(1, sizeof(*h));
@@ -331,14 +520,14 @@ HgFile *hg_disc_exe(void) {
 const char *hg_disc_exe_path(void) { return sExe; }
 
 /* the extracted folder: open dir/name, else a case-insensitive match of name */
-static FILE *open_ci(const char *dir, const char *name) {
+static DFile *open_ci(const char *dir, const char *name) {
     char path[1300];
     DIR *dp;
     struct dirent *de;
-    FILE *f;
+    DFile *f;
 
     snprintf(path, sizeof(path), "%s/%s", dir, name);
-    if ((f = fopen(path, "rb")) != NULL) {
+    if ((f = dopen(path)) != NULL) {
         return f;
     }
     if ((dp = opendir(dir)) == NULL) {
@@ -348,7 +537,7 @@ static FILE *open_ci(const char *dir, const char *name) {
     while ((de = readdir(dp)) != NULL) {
         if (strcasecmp(de->d_name, name) == 0) {
             snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
-            f = fopen(path, "rb");
+            f = dopen(path);
             break;
         }
     }
@@ -359,7 +548,7 @@ static FILE *open_ci(const char *dir, const char *name) {
 HgFile *hg_file_open(const char *folder, const char *name) {
     char want[1024];
     HgFile *h;
-    FILE *fp;
+    DFile *fp;
     int i;
 
     if (folder != NULL && folder[0] != 0) {
@@ -368,10 +557,39 @@ HgFile *hg_file_open(const char *folder, const char *name) {
         snprintf(want, sizeof(want), "%s", name);
     }
     norm(want);
+    {   /* (Vita) traducoes e mods: um arquivo em ux0:data/hg/traducao/<pasta>/<nome> e usado no lugar do
+         * original (procurado so se a pasta traducao existir; sem ela nada muda) */
+        static int haveMod = -1;
+
+        if (haveMod < 0) {
+            haveMod = is_dir("ux0:data/hg/traducao");
+            if (haveMod) fprintf(stderr, "[traducao] pasta ux0:data/hg/traducao encontrada: arquivos dela substituem os do jogo\n");
+        }
+        if (haveMod) {
+            char mdir[1300], mw[1024], *sl;
+
+            snprintf(mw, sizeof(mw), "%s", want);
+            sl = strrchr(mw, '/');
+            if (sl != NULL) {
+                *sl = 0;
+                snprintf(mdir, sizeof(mdir), "ux0:data/hg/traducao/%s", mw);
+                fp = open_ci(mdir, sl + 1);
+            } else {
+                fp = open_ci("ux0:data/hg/traducao", mw);
+            }
+            if (fp != NULL) {
+                fprintf(stderr, "[traducao] usando o arquivo traduzido: %s\n", want);
+                h = calloc(1, sizeof(*h));
+                h->fp = fp;
+                h->size = (long)dsize(fp);
+                return h;
+            }
+        }
+    }
     if (sImage[0] != 0) {
         for (i = 0; i < sNumFiles && strcasecmp(sFiles[i].path, want) != 0; i++) {
         }
-        if (i == sNumFiles || (fp = fopen(sImage, "rb")) == NULL) {
+        if (i == sNumFiles || (fp = dopen(sImage)) == NULL) {
             return NULL;
         }
         h = calloc(1, sizeof(*h));
@@ -398,8 +616,7 @@ HgFile *hg_file_open(const char *folder, const char *name) {
     }
     h = calloc(1, sizeof(*h));
     h->fp = fp;
-    fseek64(fp, 0, SEEK_END);
-    h->size = (long)ftell(fp);
+    h->size = (long)dsize(fp);
     return h;
 }
 
@@ -412,10 +629,7 @@ size_t hg_file_read(HgFile *f, void *buf, size_t n) {
     if (n > (size_t)(f->size - f->pos)) {
         n = (size_t)(f->size - f->pos);
     }
-    if (fseek64(f->fp, f->base + f->pos, SEEK_SET) != 0) {
-        return 0;
-    }
-    got = fread(buf, 1, n, f->fp);
+    got = dread_at(f->fp, f->base + f->pos, buf, n);
     f->pos += (long)got;
     return got;
 }
@@ -433,7 +647,7 @@ long hg_file_tell(const HgFile *f) { return f->pos; }
 
 void hg_file_close(HgFile *f) {
     if (f != NULL) {
-        fclose(f->fp);
+        dclose(f->fp);
         free(f);
     }
 }

@@ -35,6 +35,7 @@ void seq_reset(void);
 void seq_load_bank(int k, unsigned hd, unsigned spu);
 int seq_load(int k, unsigned addr);
 void seq_play(int k, int on);
+void seq_set_repeat(int k, int on);
 void seq_locate(int k, unsigned pos);
 int seq_playing(int k);
 void seq_midi_in(int k, unsigned msg);

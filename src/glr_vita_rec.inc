@@ -48,6 +48,10 @@ typedef struct GlrDraw {
     int post;    /* not a strip but a pass over the frame (POST_*; colour tex0, arguments prim) */
     int clipx;   /* (Vita) cenario que passa da area de recorte do PS2: so os triangulos inteiros dentro */
     int vamin;   /* (Vita) o menor alfa dos vertices (0x80 = 1.0): mistura que nao mistura nada vira opaca */
+    int light;   /* (Vita) 0: cor nos vertices; n: luz da personagem na GPU (bloco n-1 do quadro; a "cor" e a normal) */
+    float litK, lit;   /* (Vita) brilho especular da parte (lit 1: o alfa e o brilho) */
+    float sbb[4];      /* (Vita) diagnostico da FOTO: a caixa na tela (x0, y0, x1, y1 em -1..1); sbb[2] < sbb[0]: nenhuma */
+    float uvb[4];      /* (Vita) cenario: a regiao da textura usada (s0, t0, s1, t1); uvb[2] < uvb[0]: desconhecida */
 } GlrDraw;
 
 enum { POST_BLOOM = 1, POST_GLOW, POST_SCREEN2, POST_FOG, POST_VIGNETTE, POST_ALPHA_CLEAR, POST_CAUSTIC, POST_DOF, POST_MASK_CLEAR, POST_REFL, POST_SHADOW_BEGIN, POST_SHADOW_FILL, POST_IMAGE, POST_HAZE, POST_NEGATIVE, POST_ZOOM_BLUR, POST_PANIC, POST_MARKER, POST_NOP };
@@ -69,6 +73,9 @@ typedef struct GlrFrame {
     int nix, capix;
     GlrDraw *d;
     int nd, capd;
+    float (*lights)[40];   /* (Vita) as luzes das personagens (direcoes, cores, queda, olho) */
+    int nl, capl;
+    const void *lastLightSrc;
 } GlrFrame;
 
 /* (Vita) 3 quadros: um sendo gravado pelo jogo, um pronto, um sendo desenhado pela thread de
@@ -80,6 +87,36 @@ void glr_lock(void);
 void glr_unlock(void);
 void glr_frame_ready(void);
 static int sLayer = -1;
+static int sNoFxClip;   /* (Vita) config recorte_efeitos=desligado */
+static int sFogDiagPend;   /* (Vita) a FOTO pediu a lista da nevoa */
+static int sFogLinear = 1; /* (Vita) a rampa pela distancia (a da 53); config neblina=z: a rampa pelo Z (54, lavada) */
+volatile int glr_fog_diag;   /* (Vita) quadros a medir a caixa na tela dos desenhos misturados (pedido pela FOTO) */
+
+/* (Vita) a caixa na tela de pontos (x, y, z) pela matriz; 0 se algum ponto fica atras da camera */
+static void diag_box(GlrDraw *d, const float mvp[16], const float *pts, int stride, int n) {
+    int k;
+    float x0 = 9, y0 = 9, x1 = -9, y1 = -9;
+
+    d->sbb[0] = 1; d->sbb[2] = 0;
+    for (k = 0; k < n; k++) {
+        const float *p = pts + (size_t)k * stride;
+        float cx = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12];
+        float cy = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13];
+        float cw = mvp[3] * p[0] + mvp[7] * p[1] + mvp[11] * p[2] + mvp[15];
+        float sx, sy;
+
+        if (!(cw > 0.0001f)) {
+            x0 = y0 = -1; x1 = y1 = 1;   /* (passa por tras da camera: conta como a tela toda) */
+            break;
+        }
+        sx = cx * (2047.0f / 256.0f) / cw;
+        sy = cy * (2047.0f / 224.0f) / cw;
+        x0 = sx < x0 ? sx : x0; x1 = sx > x1 ? sx : x1;
+        y0 = sy < y0 ? sy : y0; y1 = sy > y1 ? sy : y1;
+    }
+    d->sbb[0] = x0 < -1 ? -1 : x0; d->sbb[1] = y0 < -1 ? -1 : y0;
+    d->sbb[2] = x1 > 1 ? 1 : x1;   d->sbb[3] = y1 > 1 ? 1 : y1;
+}
 static int sIn2D;
 static int glr_wide_now(void);   /* (Vita) dentro de glr_prim2d */
 
@@ -142,7 +179,18 @@ static int strip_fill(GlrFrame *f, GlrDraw *d, const float mvp[16], int n, const
         }
         d->vamin = amin;
     }
-    d->clipx = 0;
+    /* (Vita) o recorte do PS2 tambem nos efeitos 3D do quadro (nevoa, fumaca, particulas): o PS2 joga fora o
+     * triangulo inteiro que passa do plano de perto/longe; a GPU cortava so o pedaco de fora e sobrava um pedaco
+     * de nevoa com borda reta (a "nevoa branca" em retangulo). As sombras (camadas 6 / 0x0D) ficam como antes. */
+    if (glr_fog_diag > 0 && (prim & 0x40) && !sIn2D) {
+        diag_box(d, mvp, xyzw, 4, n);
+    } else {
+        d->sbb[0] = 1; d->sbb[2] = 0;
+    }
+    d->uvb[0] = 1; d->uvb[2] = 0;
+    d->clipx = !sIn2D && !sNoFxClip && sLayer != 6 && sLayer != 0x0D &&
+               (mvp[3] != 0.0f || mvp[7] != 0.0f || mvp[11] != 0.0f);   /* (so com camera em perspectiva; quads de tela ficam de fora) */
+    d->light = 0;
     f->nv += n;
     memcpy(d->mvp, mvp, 16 * sizeof(float));
     d->tex = tex;
@@ -189,9 +237,23 @@ int glr_reserve(int k) {
     return first;
 }
 
+/* (Vita, build 111) como glr_reserve, mas os lugares ja vem na camada certa: a ordem do quadro (por camada)
+ * e decidida antes de eles serem preenchidos, e o glr_reserve usava a camada "atual" de quem desenha - na
+ * cutscene da Daniella, com a pausa aberta, era a 0x33 (a da pausa), e ela saia por cima da tela de pausa */
+int glr_reserve_layer(int k, int layer) {
+    GlrFrame *f = &sFrames[sBuilding];
+    int first = glr_reserve(k), i;
+
+    for (i = 0; i < k; i++) {
+        f->d[first + i].layer = layer;
+    }
+    return first;
+}
+
 /* (Vita) a tira no lugar guardado `slot` (camada `layer`); clipx: o recorte do PS2 na GPU */
 void glr_strip_slot(int slot, int layer, int clipx, const float mvp[16], int n, const float *xyzw, const float *st,
-                    const uint8_t *rgba, const void *tex, uint64_t tex0, uint32_t prim) {
+                    const uint8_t *rgba, const void *tex, uint64_t tex0, uint32_t prim, const float *light, float litK,
+                    int lit) {
     GlrFrame *f = &sFrames[sBuilding];
     GlrDraw *d;
     int keepL = sLayer, keep2D = sIn2D;
@@ -204,6 +266,19 @@ void glr_strip_slot(int slot, int layer, int clipx, const float mvp[16], int n, 
     sIn2D = 0;
     if (strip_fill(f, d, mvp, n, xyzw, st, rgba, tex, tex0, prim)) {
         d->clipx = clipx;
+        if (light != NULL) {   /* (Vita) luz na GPU: o bloco de luz guardado no quadro (um por personagem) */
+            if (f->nl == 0 || f->lastLightSrc != (const void *)light) {
+                if (f->nl + 1 > f->capl) {
+                    f->capl = f->capl * 2 + 16;
+                    f->lights = realloc(f->lights, (size_t)f->capl * sizeof(f->lights[0]));
+                }
+                memcpy(f->lights[f->nl++], light, sizeof(f->lights[0]));
+                f->lastLightSrc = light;
+            }
+            d->light = f->nl;
+            d->litK = litK;
+            d->lit = lit ? 1.0f : 0.0f;
+        }
     } else {
         memset(d, 0, sizeof(*d));
         d->post = POST_NOP;
@@ -227,10 +302,15 @@ typedef struct GlrStatic {
     int vbase, ifirst, nix;
     float bb[6];   /* (Vita) a caixa da tira (x, y, z minimos e maximos) */
     int amin;      /* (Vita) o menor alfa dos vertices */
+    int nck;       /* (Vita) pedacos de GLR_CK triangulos, cada um com a sua caixa (recorte do PS2 por pedaco) */
+    float (*cbb)[6];
+    float uvb[4];  /* (Vita) a regiao da textura que a tira usa (s0, t0, s1, t1) */
     struct GlrStatic *next;
 } GlrStatic;
 
 #define GLR_STATIC_HASH 4096
+#define GLR_CK 48
+extern volatile unsigned char glr_fx_off[32];
 #define GLR_ARENA_MAX_V 450000
 static GlrStatic *sStatic[GLR_STATIC_HASH];
 static GlrVertex *sArenaV;
@@ -316,6 +396,48 @@ static void static_fill(GlrStatic *e, const float *xyzw, const float *st, const 
         ix += 3;
     }
     e->nix = cnt;
+    {   /* (Vita) a caixa de cada pedaco de GLR_CK triangulos (na ordem dos indices) */
+        int ntri = cnt / 3, nck = (ntri + GLR_CK - 1) / GLR_CK, t, j = 0;
+        const uint32_t *q = sArenaI + e->ifirst;
+
+        if (nck > e->nck || e->cbb == NULL) {
+            free(e->cbb);
+            e->cbb = malloc((size_t)(nck > 0 ? nck : 1) * sizeof(e->cbb[0]));
+        }
+        e->nck = e->cbb ? nck : 0;
+        for (t = 0; t < ntri && e->cbb; t++) {
+            float *b = e->cbb[t / GLR_CK];
+            int c, v;
+
+            if (t % GLR_CK == 0) {
+                b[0] = b[1] = b[2] = 1e30f;
+                b[3] = b[4] = b[5] = -1e30f;
+            }
+            for (v = 0; v < 3; v++, j++) {
+                const float *pv = xyzw + (size_t)(q[j] - (uint32_t)e->vbase) * 4;
+
+                for (c = 0; c < 3; c++) {
+                    b[c] = pv[c] < b[c] ? pv[c] : b[c];
+                    b[3 + c] = pv[c] > b[3 + c] ? pv[c] : b[3 + c];
+                }
+            }
+        }
+    }
+    {   /* (Vita) a regiao da textura usada pela tira */
+        int k;
+
+        e->uvb[0] = e->uvb[1] = 1e30f;
+        e->uvb[2] = e->uvb[3] = -1e30f;
+        for (k = 0; k < n && st != NULL; k++) {
+            float s = st[k * 2], t = st[k * 2 + 1];
+
+            e->uvb[0] = s < e->uvb[0] ? s : e->uvb[0]; e->uvb[2] = s > e->uvb[2] ? s : e->uvb[2];
+            e->uvb[1] = t < e->uvb[1] ? t : e->uvb[1]; e->uvb[3] = t > e->uvb[3] ? t : e->uvb[3];
+        }
+        if (!(e->uvb[2] >= e->uvb[0]) || !(e->uvb[3] >= e->uvb[1])) {
+            e->uvb[0] = 1; e->uvb[2] = 0;
+        }
+    }
     if (e->vbase < sDirtyV0) sDirtyV0 = e->vbase;
     if (e->vbase + n > sDirtyV1) sDirtyV1 = e->vbase + n;
     if (e->ifirst < sDirtyI0) sDirtyI0 = e->ifirst;
@@ -323,12 +445,55 @@ static void static_fill(GlrStatic *e, const float *xyzw, const float *st, const 
     sArenaVersion++;
 }
 
+static int box_corner_in(const float mvp[16], const float *bb, int k) {
+    float x = bb[(k & 1) ? 3 : 0], y = bb[(k & 2) ? 4 : 1], z = bb[(k & 4) ? 5 : 2];
+    float cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
+    float cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
+    float cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
+    float cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
+
+    return cx <= cw && cx >= -cw && cy <= cw && cy >= -cw && cz <= cw && cz >= -cw;
+}
+
+static void static_draw(GlrFrame *f, const GlrStatic *e, const float mvp[16], const void *tex, uint64_t tex0, uint32_t prim,
+                        int ifirst, int n, int clipx) {
+    GlrDraw *d;
+
+    if (f->nd + 1 > f->capd) {
+        f->capd = f->capd * 2 + 256;
+        f->d = realloc(f->d, f->capd * sizeof(GlrDraw));
+    }
+    d = &f->d[f->nd++];
+    memset(d, 0, sizeof(*d));
+    d->stat = 1;
+    d->vamin = e->amin;
+    d->ifirst = ifirst;
+    d->n = n;
+    memcpy(d->mvp, mvp, sizeof(d->mvp));
+    d->tex = tex;
+    d->tex0 = tex0;
+    d->prim = prim;
+    d->layer = sLayer;
+    d->clipx = clipx;
+    memcpy(d->uvb, e->uvb, sizeof(d->uvb));
+    if (glr_fog_diag > 0 && (prim & 0x40)) {   /* (diagnostico: os 8 cantos da caixa da tira) */
+        float c[8][3];
+        int k;
+
+        for (k = 0; k < 8; k++) {
+            c[k][0] = e->bb[(k & 1) ? 3 : 0]; c[k][1] = e->bb[(k & 2) ? 4 : 1]; c[k][2] = e->bb[(k & 4) ? 5 : 2];
+        }
+        diag_box(d, mvp, &c[0][0], 3, 8);
+    } else {
+        d->sbb[0] = 1; d->sbb[2] = 0;
+    }
+}
+
 void glr_strip_static(const float mvp[16], int n, const float *xyzw, const float *st, const uint8_t *rgba,
                       const void *tex, uint64_t tex0, uint32_t prim) {
     GlrFrame *f = &sFrames[sBuilding];
     uint32_t h, check;
     GlrStatic *e;
-    GlrDraw *d;
 
     if (n < 3) {
         return;
@@ -350,6 +515,7 @@ void glr_strip_static(const float mvp[16], int n, const float *xyzw, const float
                     GlrStatic *x = sStatic[k];
 
                     sStatic[k] = x->next;
+                    free(x->cbb);
                     free(x);
                 }
             }
@@ -384,34 +550,43 @@ void glr_strip_static(const float mvp[16], int n, const float *xyzw, const float
     if (e->nix == 0) {
         return;
     }
-    if (f->nd + 1 > f->capd) {
-        f->capd = f->capd * 2 + 256;
-        f->d = realloc(f->d, f->capd * sizeof(GlrDraw));
-    }
-    d = &f->d[f->nd++];
-    memset(d, 0, sizeof(*d));
-    d->stat = 1;
-    d->vamin = e->amin;
-    d->ifirst = e->ifirst;
-    d->n = e->nix;
-    memcpy(d->mvp, mvp, sizeof(d->mvp));
-    d->tex = tex;
-    d->tex0 = tex0;
-    d->prim = prim;
-    d->layer = sLayer;
-    {   /* (Vita) os 8 cantos da caixa dentro de |x|, |y|, |z| <= w (o recorte do PS2)? senao, recorte por triangulo */
+    {
         int k, inside = 1;
 
-        for (k = 0; k < 8 && inside; k++) {
-            float x = e->bb[(k & 1) ? 3 : 0], y = e->bb[(k & 2) ? 4 : 1], z = e->bb[(k & 4) ? 5 : 2];
-            float cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
-            float cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
-            float cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
-            float cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-
-            inside = cx <= cw && cx >= -cw && cy <= cw && cy >= -cw && cz <= cw && cz >= -cw;
+        for (k = 0; k < 8 && inside; k++) {   /* (Vita) os 8 cantos da caixa dentro de |x|, |y|, |z| <= w (o recorte do PS2)? */
+            inside = box_corner_in(mvp, e->bb, k);
         }
-        d->clipx = !inside;
+        if (inside || glr_fx_off[20] || e->nck <= 1) {
+            static_draw(f, e, mvp, tex, tex0, prim, e->ifirst, e->nix, !inside);
+            return;
+        }
+        {   /* (Vita) senao, por pedaco: os que estao todo dentro vao sem o teste por pixel (discard), que na
+             * GPU do Vita impede de esconder o que fica atras sem pintar; os de fora mantem o recorte */
+            int c, run0 = 0, runX = -1;
+
+            for (c = 0; c <= e->nck; c++) {
+                int x = -1;
+
+                if (c < e->nck) {
+                    int in = 1;
+
+                    for (k = 0; k < 8 && in; k++) {
+                        in = box_corner_in(mvp, e->cbb[c], k);
+                    }
+                    x = !in;
+                }
+                if (c == e->nck || (runX >= 0 && x != runX)) {
+                    int a = run0 * GLR_CK * 3, b = c * GLR_CK * 3;
+
+                    if (b > e->nix) b = e->nix;
+                    if (b > a) {
+                        static_draw(f, e, mvp, tex, tex0, prim, e->ifirst + a, b - a, runX);
+                    }
+                    run0 = c;
+                }
+                runX = x;
+            }
+        }
     }
 }
 
@@ -523,6 +698,8 @@ void glr_end_frame(void) {
     b->nv = 0;
     b->nix = 0;
     b->nd = 0;
+    b->nl = 0;
+    b->lastLightSrc = NULL;
     b->overlay = 0;
     b->tinted[0] = b->tinted[1] = b->tinted[2] = b->tinted[3] = 0;
     b->soft = 0;
@@ -754,6 +931,7 @@ void glr_shadow_fill(float x0, float y0, float x1, float y1, uint32_t rgba) {
 static uint32_t sImgAddr = 0xFFFFFFFF;
 static uint8_t *sImgPixels;
 static int sImgW, sImgH, sImgDirty;
+static int sImgOpaque;   /* (Vita, build 109) 1: a ultima imagem enviada nao tem nenhum pixel transparente */
 static GLuint sImgTex;
 
 void glr_vram_upload(uint32_t addr, const void *rgba, int w, int h) {
@@ -765,6 +943,16 @@ void glr_vram_upload(uint32_t addr, const void *rgba, int w, int h) {
     }
     glr_lock();
     memcpy(sImgPixels, rgba, (size_t)w * h * 4);
+    {   /* (Vita, build 109) a imagem e toda opaca? (amostra de 1 em cada 7 pixels) */
+        const uint8_t *px = (const uint8_t *)rgba;
+        size_t q, np = (size_t)w * h;
+        int op = 1;
+
+        for (q = 3; q < np && op; q += 7) {
+            op = px[q * 4 + 3] >= 0x80;   /* (0x80 = opaco no PS2) */
+        }
+        sImgOpaque = op;
+    }
     sImgAddr = addr;
     sImgW = w;
     sImgH = h;
@@ -849,8 +1037,20 @@ static int tex_decode(const TexEntry *t, uint32_t *out, int csa) {
         for (i = 0; i < n; i++) {
             pal[i] = clut_entry(t, clut, i, n, csa);
         }
-        for (i = 0; i < w * h; i++) {
-            out[i] = t->psm == PSMT8 ? pal[img[i]] : pal[(img[i >> 1] >> ((i & 1) * 4)) & 0xF];
+        if (t->psm == PSMT8) {   /* (Vita) um laco por formato: sem o teste por pixel */
+            for (i = 0; i < w * h; i++) {
+                out[i] = pal[img[i]];
+            }
+        } else {
+            for (i = 0; i + 1 < w * h; i += 2) {
+                uint8_t b = img[i >> 1];
+
+                out[i] = pal[b & 0xF];
+                out[i + 1] = pal[b >> 4];
+            }
+            if (i < w * h) {
+                out[i] = pal[img[i >> 1] & 0xF];
+            }
         }
         return 1;
     case PSMCT32:

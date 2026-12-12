@@ -4,9 +4,9 @@
  * Mapeamento:
  *   X/O/Quadrado/Triangulo -> iguais;  L/R -> L1/R1;  START/SELECT -> iguais
  *   direcional -> direcional; analogicos -> analogicos
- *   touch traseiro: metade de cima esquerda = L2, direita = R2;
- *                   metade de baixo esquerda = L3, direita = R3
- *   touch frontal canto superior esquerdo/direito = L2/R2 (alternativa) */
+ *   touch frontal (tela): canto inferior esquerdo = L2, inferior direito = R2;
+ *                         canto superior esquerdo = L3, superior direito = R3
+ *   touch traseiro: desligado (a mao encostava nele ao segurar o Vita) */
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 #include <string.h>
@@ -15,6 +15,12 @@ enum {
     B_SELECT = 0, B_L3, B_R3, B_START, B_UP, B_RIGHT, B_DOWN, B_LEFT,
     B_L2, B_R2, B_L1, B_R1, B_TRIANGLE, B_CIRCLE, B_CROSS, B_SQUARE
 };
+/* (Vita) menu de trapacas: L1 + Triangulo abre e fecha; direcional escolhe, X liga/desliga, O fecha */
+volatile unsigned char hg_cheat[8];
+volatile int hg_cheat_open, hg_cheat_sel, hg_cheat_dirty = 1;
+volatile int hg_quick_slot = 1;   /* (Vita) o espaco de salvamento rapido escolhido (1..9) */
+#define HG_CHEAT_N 4              /* (Vita) so as 4 trapacas: o salvamento rapido foi tirado (estragava o progresso) */
+
 static const signed char sPressure[16] = { -1, -1, -1, -1, 6, 4, 7, 5, 14, 15, 12, 13, 8, 9, 10, 11 };
 
 void hg_input_read(unsigned char *data) {
@@ -38,12 +44,6 @@ void hg_input_read(unsigned char *data) {
     if (c.buttons & SCE_CTRL_START) b |= 1u << B_START;
     if (c.buttons & SCE_CTRL_SELECT) b |= 1u << B_SELECT;
 
-    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1) > 0) {
-        for (i = 0; i < (int)t.reportNum; i++) {   /* traseiro: 1920 x 890 */
-            int left = t.report[i].x < 960, top = t.report[i].y < 445;
-            b |= 1u << (top ? (left ? B_L2 : B_R2) : (left ? B_L3 : B_R3));
-        }
-    }
     if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1) > 0) {
         extern int glr_fx_touch(int x, int y);
         extern volatile int glr_fx_panel;
@@ -57,18 +57,56 @@ void hg_input_read(unsigned char *data) {
         for (i = 0; i < (int)t.reportNum; i++) {   /* frontal: 1920 x 1088 */
             int sx = t.report[i].x / 2, sy = t.report[i].y / 2;
 
-            if ((sx >= 920 && sy < 30) || (glr_fx_panel && sx >= 640)) {
+            extern const int hg_slus_stripped;
+
+            if (!hg_slus_stripped && ((sx >= 920 && sy < 30) || (glr_fx_panel && sx >= 640))) {
                 continue;   /* (toque do painel, nao do jogo) */
             }
-            if (t.report[i].y < 300) {
+            if (t.report[i].y > 788) {          /* faixa de baixo (ultimos ~150 de 544 pontos) */
                 if (t.report[i].x < 400) b |= 1u << B_L2;
                 else if (t.report[i].x > 1520) b |= 1u << B_R2;
+            } else if (t.report[i].y < 300) {   /* faixa de cima */
+                if (t.report[i].x < 400) b |= 1u << B_L3;
+                else if (t.report[i].x > 1520) b |= 1u << B_R3;
             }
         }
     }
     {
         extern int hg_options_open(void);
         if (hg_options_open()) { b = 0; c.lx = c.ly = c.rx = c.ry = 0x80; }
+    }
+    {   /* (Vita) menu de trapacas */
+        static unsigned prev;
+        static int comboHeld;
+        unsigned now = b, edge = now & ~prev;
+        int combo = 0;   /* (Vita) menu de trapacas removido: L1+Triangulo vai para o jogo */
+
+        prev = now;
+        if (combo && !comboHeld) {
+            hg_cheat_open = !hg_cheat_open;
+            hg_cheat_dirty = 1;
+        }
+        comboHeld = combo;
+        if (hg_cheat_open) {
+            if (edge & (1u << B_UP)) { hg_cheat_sel = (hg_cheat_sel + HG_CHEAT_N - 1) % HG_CHEAT_N; hg_cheat_dirty = 1; }
+            if (edge & (1u << B_DOWN)) { hg_cheat_sel = (hg_cheat_sel + 1) % HG_CHEAT_N; hg_cheat_dirty = 1; }
+            if (hg_cheat_sel == 4 && (edge & (1u << B_LEFT))) { hg_quick_slot = hg_quick_slot > 1 ? hg_quick_slot - 1 : 9; hg_cheat_dirty = 1; }
+            if (hg_cheat_sel == 4 && (edge & (1u << B_RIGHT))) { hg_quick_slot = hg_quick_slot < 9 ? hg_quick_slot + 1 : 1; hg_cheat_dirty = 1; }
+            if (edge & (1u << B_CROSS)) {
+                extern void hg_quick_ask(int save, int slot);
+
+                (void)hg_quick_ask;
+                if (hg_cheat_sel < 4) {
+                    hg_cheat[hg_cheat_sel] = !hg_cheat[hg_cheat_sel];
+                }
+                hg_cheat_dirty = 1;
+            }
+            if (edge & (1u << B_CIRCLE)) { hg_cheat_open = 0; hg_cheat_dirty = 1; }
+        }
+        if (hg_cheat_open || comboHeld) {   /* (o jogo nao recebe nada com o menu aberto, nem o combo) */
+            b = 0;
+            c.lx = c.ly = c.rx = c.ry = 0x80;
+        }
     }
     data[0] = (unsigned char)~(b & 0xFF);
     data[1] = (unsigned char)~(b >> 8);

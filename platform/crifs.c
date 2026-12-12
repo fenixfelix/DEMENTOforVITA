@@ -54,6 +54,8 @@ const char *crifs_folder(const void *list) {
 
 HgFile *crifs_open(const char *folder, const char *name) { return hg_file_open(folder, name); }
 
+volatile int hg_cur_room = -1;   /* (Vita) a sala atual (numero do ST1_xxx.HD), -1 se nao sabida */
+
 /* ADXF open of `name` in the folder whose listing is `list` (NULL handle if missing) */
 void *ADXF_OpenInDir(const char *name, void *list) {
     const char *dir = crifs_folder(list);
@@ -68,6 +70,14 @@ void *ADXF_OpenInDir(const char *name, void *list) {
     h->f = f;
     h->stat = ADXF_STAT_STOP;
     fprintf(stderr, "crifs: open %s/%s (%ld bytes)\n", dir, name, hg_file_size(f));
+    {   /* (Vita) a sala atual: o banco de som da sala (ST1_xxx.HD) so e aberto ao entrar nela */
+        unsigned r;
+        char ext[8];
+
+        if (sscanf(name, "ST1_%3x.%3s", &r, ext) == 2 && (ext[0] == 'H' || ext[0] == 'h')) {
+            hg_cur_room = (int)r;
+        }
+    }
     return h;
 }
 

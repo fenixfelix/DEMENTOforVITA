@@ -573,6 +573,10 @@ static void video_show(Ply *p) {
                 int k = py[x];
 
                 o[3] = (uint8_t)(k <= p->keyLo ? 0 : k >= p->keyHi ? 0x80 : (k - p->keyLo) * 0x80 / (p->keyHi - p->keyLo));
+            } else if (p->compo == 0x41) {   /* three-level alpha by the luminance (black clear) */
+                int k = py[x];
+
+                o[3] = (uint8_t)(k < 0x40 ? 0 : k < 0xA0 ? 0x40 : 0x80);
             } else {
                 o[3] = 0x80;
             }
@@ -742,6 +746,53 @@ static void key_alpha(const Ply *p, const AvFramePrefix *f, uint8_t *dst, int w,
     }
 }
 
+/* alfa de tres niveis (compo 0x41, a faixa do GAME OVER): o brilho (Y) carrega o alfa - perto de 0
+ * transparente, a faixa do meio meio transparente, a faixa de cima (0xD0..0xF8) opaca, com o brilho de
+ * verdade espremido dentro dela (analisando o filme: o vermelho mais forte e o Y mais baixo da faixa).
+ * Esticando a faixa de volta para o brilho inteiro as letras ficam vermelho-sangue com brilhos claros. */
+static void yuv3_px(int y, int u, int v, uint8_t *o) {
+    int a, lum, c, d = u - 128, e = v - 128, r, g, b;
+
+    if (y < 0x40) {
+        o[0] = o[1] = o[2] = 0;
+        o[3] = 0;
+        return;
+    }
+    if (y < 0xD0) {
+        a = 0x40;
+        lum = y;
+    } else {
+        a = 0x80;
+        lum = 16 + (y - 216) * 219 / 32;
+        lum = lum < 16 ? 16 : lum > 235 ? 235 : lum;
+    }
+    c = (lum - 16) * 298;
+    r = (c + 409 * e + 128) >> 8;
+    g = (c - 100 * d - 208 * e + 128) >> 8;
+    b = (c + 516 * d + 128) >> 8;
+    o[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+    o[1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+    o[2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+    o[3] = (uint8_t)a;
+}
+
+#ifdef __vita__
+static void key3_alpha(const AvFramePrefix *f, uint8_t *dst, int w, int h) {
+    int x, y;
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *py = f->data[0] + y * f->linesize[0];
+        const uint8_t *pu = f->data[1] + (y / 2) * f->linesize[1];
+        const uint8_t *pv = f->data[2] + (y / 2) * f->linesize[2];
+        uint8_t *o = dst + (size_t)y * w * 4;
+
+        for (x = 0; x < w; x++, o += 4) {
+            yuv3_px(py[x], pu[x / 2], pv[x / 2], o);
+        }
+    }
+}
+#endif
+
 static uint64_t us_now(void) { return SDL_GetTicksNS() / 1000; }
 
 /* a thread do filme: demux, decodifica e converte adiantado, em ate 3 slots livres */
@@ -795,6 +846,8 @@ static int filme_thread(SceSize args, void *argp) {
                 yuv_rgba_neon(f, p->slot[fr], w, h);
                 if (p->compo == 0x31) {
                     key_alpha(p, f, p->slot[fr], w, h);
+                } else if (p->compo == 0x41) {
+                    key3_alpha(f, p->slot[fr], w, h);
                 }
                 sceKernelLockMutex(p->mtx, 1, NULL);
                 p->slotNo[fr] = p->readyNo;
@@ -1032,10 +1085,14 @@ void mwPlyGetCurFrm(void *ply, void *frmObj) {
         return;
     }
     ply_update(p);
-    if (p->fresh && p->rgb != NULL) {
-        *(uint8_t **)o = p->rgb;
+    /* (Vita) o tamanho sempre (so a imagem indica quadro novo): quem desenha o quadro guardado - a faixa
+     * do GAME OVER - le o tamanho daqui todo quadro; com 0 x 0 a textura sumia e ficava um retangulo branco */
+    if (p->w > 0 && p->h > 0) {
         *(int *)(o + 0x8) = p->w;
         *(int *)(o + 0xC) = p->h;
+    }
+    if (p->fresh && p->rgb != NULL) {
+        *(uint8_t **)o = p->rgb;
         *(int *)(o + 0x20) = p->shownNo;
         p->fresh = 0;
     }

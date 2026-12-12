@@ -36,6 +36,8 @@ void glr_strip(const float mvp[16], int n, const float *xyzw, const float *st, c
 /* PC-only bit: the vertex alpha is a mask for the passes that read the frame's alpha (the lit
  * model parts' specular term), not transparency: only fully transparent texels are dropped */
 #define GLR_PRIM_KEEPA 0x2000u
+/* (Vita) recorte pela textura so do alfa >= 0x40 (meio), em vez de qualquer alfa: os cilios da Daniella */
+#define GLR_PRIM_AREF 0x1000u
 /* PC-only bit: with GLR_PRIM_FIX, a mix instead: (Cs - Cd) * FIX / 128 + Cd (GS ALPHA 0x64) */
 #define GLR_PRIM_LERP 0x4000u
 

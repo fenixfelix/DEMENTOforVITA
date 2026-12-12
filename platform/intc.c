@@ -80,6 +80,12 @@ static void hg_vblank_tick(void) {
         extern volatile unsigned long long hg_perf_wait_ns;   /* video_vita.c: log de desempenho */
         hg_perf_wait_ns += next - now;
         SDL_DelayPrecise(next - now);
+    } else if (now > next + 16683333) {
+        /* (Vita, build 92) atrasado mais de 1 vblank: o atraso nao vira divida. Antes a divida ia ate 1 s e,
+         * depois de um trecho pesado ou de um carregamento, o jogo corria a 40-60 quadros/s ate "pagar".
+         * Guardando no maximo 1 vblank, o quadro lento sai assim que fica pronto (o mesmo desempenho de antes
+         * nos lugares pesados), mas nunca ha rajada depois. */
+        next = now - 16683333;
     }
     hg_vblank();
 }

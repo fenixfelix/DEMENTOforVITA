@@ -130,6 +130,15 @@ int func_001B2160(uint8_t *r) {
     uint32_t t, a;
 
     memcpy(&t, r + 0x304D4C, 4);
+    {   /* (Vita, build 104) DIAGNOSTICO: o tom da camada do Riccardo (so quando muda) */
+        extern void hg_vita_log(const char *, ...);
+        static uint32_t last = 0xDEADBEEFu;
+        static int n;
+        if (t != last && n < 200) {
+            last = t; n++;
+            hg_vita_log("[transparencia] camada do Riccardo: tom %08X (alfa %u de 128)\n", (unsigned)t, (unsigned)(t >> 24));
+        }
+    }
     a = t >> 24 > 0x80 ? 0x80 : t >> 24;
     glr_tint_layer(0x11, 0x808080u | a << 24);
     return 1;
